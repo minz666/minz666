@@ -1,0 +1,696 @@
+#property strict
+#property version   "8.22"
+#property description "MT5 EA - API SIGNAL (TP API + STEP SL TRAIL + BE BUFFER + TP3 RUNNER + SWITCH ON NEW SIGNAL + MANUAL LOT)"
+
+// ===== LICENSE =====
+#define ALLOWED_ACCOUNT MASUKAN_ID_TRADE_KALIAN
+
+// ===== INPUT =====
+input double RiskPercent           = 1.0;
+input double ManualLot             = 0.5;   // >0 = pakai lot manual, 0 = pakai risk management
+input int    MaxSignalAgeMinutes   = 10;
+input int    EntryTolerancePoints  = 300;
+input int    ApiIntervalSeconds    = 30;
+input int    MaxApiRetry           = 3;
+
+// mapping symbol broker (contoh: XAUUSD -> XAUUSDc)
+input string BrokerSuffix          = "c";
+
+// ---- TP1 management (legacy buffer for BE calc) ----
+input bool   UseBreakevenAfterTP1  = true;   // dipakai untuk hitung target BE(+buffer)
+input int    BE_BufferPoints       = 50;     // points
+
+// ---- SL move mode ----
+// 0 = TP1: SL -> BE+buffer (mode lama)
+// 1 = TP1: tidak pindah, TP2: SL -> TP1 (MODE DEFAULT sesuai request)
+// 2 = TP1: SL geser setengah jalan menuju BE, TP2: SL -> TP1 (saran alternatif)
+input int    SLMoveMode            = 1;
+
+// ---- TP3 runner ----
+input bool   EnableRunnerAfterTP3  = true;   // saat touch TP3: hapus TP, trailing SL
+input int    TP3TrailPoints        = 150;    // jarak trailing dari harga (points)
+
+// ---- Switch position on new signal ----
+input bool   SwitchOnNewSignal         = true;  // sinyal baru beda arah -> close posisi lama -> open posisi baru
+input bool   CloseAnyPositionOnSymbol  = false; // true=tutup semua posisi di symbol tsb (termasuk manual). false=hanya posisi EA (magic sama)
+input int    CloseRetry                = 3;
+input int    OpenRetry                 = 3;
+input int    CloseSlippagePoints       = 50;
+
+// debug log
+input bool   DebugLog               = true;
+
+// ===== GLOBAL =====
+string API_URL = "https://pentil.pink/api/sinyal.php?license=XCRYPTFUCK";
+string last_signal_id = "";
+
+double g_tp1 = 0;
+double g_tp2 = 0;
+double g_tp3 = 0;
+
+double g_initial_sl = 0;   // ✅ simpan SL awal untuk mode SLMoveMode=2
+
+bool   sl_tp1_moved = false;
+bool   sl_tp2_moved = false;
+bool   tp3_runner_enabled = false;
+
+long   EA_MAGIC = 20260114;
+
+// aktif symbol yang sedang di-manage
+string g_active_symbol = "";
+
+// =====================================================
+int OnInit()
+{
+   if(AccountInfoInteger(ACCOUNT_LOGIN) != (long)ALLOWED_ACCOUNT)
+   {
+      Alert("LICENSE INVALID");
+      return INIT_FAILED;
+   }
+   Print("EA FINAL V3 STARTED 8.22");
+   return INIT_SUCCEEDED;
+}
+
+// =====================================================
+void OnTick()
+{
+   static datetime last_call = 0;
+
+   if(TimeCurrent() - last_call >= ApiIntervalSeconds)
+   {
+      last_call = TimeCurrent();
+      FetchSignal();
+   }
+
+   ManageTrailingSL();
+}
+
+// =====================================================
+void FetchSignal()
+{
+   for(int i=0; i<MaxApiRetry; i++)
+   {
+      string json = GetAPI();
+      if(json != "")
+      {
+         ProcessSignal(json);
+         return;
+      }
+      Sleep(300);
+   }
+}
+
+// =====================================================
+string GetAPI()
+{
+   uchar  result[];
+   string result_headers;
+
+   string headers = "Content-Type: text/plain\r\n";
+   int    timeout = 5000;
+
+   uchar data[];
+   ResetLastError();
+
+   int res = WebRequest("GET", API_URL, headers, timeout, data, result, result_headers);
+
+   if(res == -1)
+   {
+      Print("WebRequest failed, error: ", GetLastError());
+      return "";
+   }
+
+   string response = CharArrayToString(result, 0, -1);
+   StringReplace(response, "\n", "");
+   StringReplace(response, "\r", "");
+   return response;
+}
+
+// =====================================================
+string JV(string json, string key)
+{
+   string p="\""+key+"\":";
+   int pos=StringFind(json,p);
+   if(pos<0) return "";
+
+   pos+=StringLen(p);
+
+   while(pos < StringLen(json))
+   {
+      int c = StringGetCharacter(json, pos);
+      if(c==' ' || c=='\t') pos++;
+      else break;
+   }
+
+   if(pos >= StringLen(json)) return "";
+
+   if(StringGetCharacter(json, pos) == '\"')
+   {
+      pos++;
+      int end=pos;
+      while(end < StringLen(json) && StringGetCharacter(json, end) != '\"') end++;
+      if(end <= pos) return "";
+      return StringSubstr(json, pos, end-pos);
+   }
+
+   int end=pos;
+   while(end < StringLen(json))
+   {
+      int c = StringGetCharacter(json, end);
+      if(c==',' || c=='}' || c==']') break;
+      end++;
+   }
+
+   if(end <= pos) return "";
+   string out = StringSubstr(json, pos, end-pos);
+   StringTrimRight(out);
+   return out;
+}
+
+// =====================================================
+datetime ParseSignalTime(string t)
+{
+   if(StringLen(t)<19) return 0;
+
+   MqlDateTime dt;
+   dt.year = (int)StringToInteger(StringSubstr(t,0,4));
+   dt.mon  = (int)StringToInteger(StringSubstr(t,5,2));
+   dt.day  = (int)StringToInteger(StringSubstr(t,8,2));
+   dt.hour = (int)StringToInteger(StringSubstr(t,11,2));
+   dt.min  = (int)StringToInteger(StringSubstr(t,14,2));
+   dt.sec  = (int)StringToInteger(StringSubstr(t,17,2));
+   dt.day_of_week = 0;
+   dt.day_of_year = 0;
+
+   return StructToTime(dt);
+}
+
+// =====================================================
+string ResolveSymbol(string apiSym)
+{
+   if(SymbolSelect(apiSym, true))
+      return apiSym;
+
+   if(BrokerSuffix != "")
+   {
+      string withSuffix = apiSym + BrokerSuffix;
+      if(SymbolSelect(withSuffix, true))
+         return withSuffix;
+   }
+
+   int total = SymbolsTotal(false);
+   for(int i=0; i<total; i++)
+   {
+      string s = SymbolName(i, false);
+      if(StringFind(s, apiSym) == 0)
+      {
+         if(SymbolSelect(s, true))
+            return s;
+      }
+   }
+
+   return apiSym;
+}
+
+// =====================================================
+// ✅ NORMALIZE LOT
+double NormalizeLot(string sym, double lotIn)
+{
+   double minLot  = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+   double maxLot  = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
+   double stepLot = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
+
+   if(stepLot <= 0) stepLot = 0.01;
+
+   double lot = MathMax(minLot, MathMin(maxLot, lotIn));
+   lot = MathFloor(lot / stepLot + 1e-9) * stepLot;
+   if(lot < minLot) lot = minLot;
+
+   return NormalizeDouble(lot, 8);
+}
+
+// =====================================================
+// ===== SEND DEAL (OPEN / CLOSE) =====
+bool SendDeal(string sym, ENUM_ORDER_TYPE type, double vol, double sl, double tp, ulong position_to_close=0)
+{
+   MqlTick tick;
+   if(!SymbolInfoTick(sym, tick))
+   {
+      Print("GetTick failed for ", sym);
+      return false;
+   }
+
+   MqlTradeRequest r;
+   MqlTradeResult  rs;
+   ZeroMemory(r);
+   ZeroMemory(rs);
+
+   r.action    = TRADE_ACTION_DEAL;
+   r.symbol    = sym;
+   r.volume    = vol;
+   r.magic     = EA_MAGIC;
+   r.deviation = CloseSlippagePoints;
+   r.type      = type;
+   r.sl        = sl;
+   r.tp        = tp;
+   r.type_time = ORDER_TIME_GTC;
+
+   if(position_to_close > 0)
+      r.position = position_to_close;
+
+   if(type == ORDER_TYPE_BUY)  r.price = tick.ask;
+   if(type == ORDER_TYPE_SELL) r.price = tick.bid;
+
+   // ✅ PENTING: JANGAN set type_filling (biar terminal/broker yang pilih)
+
+   bool ok = OrderSend(r, rs);
+   if(!ok || (rs.retcode!=10009 && rs.retcode!=10008))
+   {
+      Print("OrderSend failed. sym=", sym, " retcode=", rs.retcode, " comment=", rs.comment);
+      return false;
+   }
+   return true;
+}
+
+// =====================================================
+// ===== CLOSE POSITION(S) ON SYMBOL =====
+bool ClosePositionsOnSymbol(string sym)
+{
+   for(int attempt=1; attempt<=CloseRetry; attempt++)
+   {
+      int total = PositionsTotal();
+      for(int i=total-1; i>=0; i--)
+      {
+         ulong ticket = (ulong)PositionGetTicket(i);
+         if(ticket == 0) continue;
+         if(!PositionSelectByTicket(ticket)) continue;
+
+         if(PositionGetString(POSITION_SYMBOL) != sym) continue;
+
+         long magic = (long)PositionGetInteger(POSITION_MAGIC);
+         if(!CloseAnyPositionOnSymbol && magic != EA_MAGIC) continue;
+
+         long   type   = (long)PositionGetInteger(POSITION_TYPE);
+         double vol    = PositionGetDouble(POSITION_VOLUME);
+
+         bool closeOk=false;
+         if(type == POSITION_TYPE_BUY)
+            closeOk = SendDeal(sym, ORDER_TYPE_SELL, vol, 0.0, 0.0, ticket);
+         else if(type == POSITION_TYPE_SELL)
+            closeOk = SendDeal(sym, ORDER_TYPE_BUY,  vol, 0.0, 0.0, ticket);
+
+         if(!closeOk)
+         {
+            if(DebugLog) Print("Close attempt failed for ticket=", ticket);
+         }
+         else
+         {
+            if(DebugLog) Print("Closed position. sym=", sym, " ticket=", ticket);
+         }
+      }
+
+      bool stillExists=false;
+      int total2 = PositionsTotal();
+      for(int j=total2-1; j>=0; j--)
+      {
+         ulong t2 = (ulong)PositionGetTicket(j);
+         if(t2==0) continue;
+         if(!PositionSelectByTicket(t2)) continue;
+
+         if(PositionGetString(POSITION_SYMBOL) != sym) continue;
+
+         long m2 = (long)PositionGetInteger(POSITION_MAGIC);
+         if(!CloseAnyPositionOnSymbol && m2 != EA_MAGIC) continue;
+
+         stillExists=true; break;
+      }
+
+      if(!stillExists) return true;
+
+      Sleep(250);
+   }
+   return false;
+}
+
+// =====================================================
+void ResetStateAfterPositionChange()
+{
+   sl_tp1_moved = false;
+   sl_tp2_moved = false;
+   tp3_runner_enabled = false;
+
+   g_initial_sl = 0;
+}
+
+// =====================================================
+double CalculateLot(string sym,double entry,double sl)
+{
+   double riskMoney = AccountInfoDouble(ACCOUNT_BALANCE) * (RiskPercent/100.0);
+   double tickVal   = SymbolInfoDouble(sym,SYMBOL_TRADE_TICK_VALUE);
+   double tickSize  = SymbolInfoDouble(sym,SYMBOL_TRADE_TICK_SIZE);
+   double dist      = MathAbs(entry-sl);
+
+   if(dist<=0 || tickVal<=0 || tickSize<=0) return 0;
+
+   double lossPerLot = (dist/tickSize) * tickVal;
+   if(lossPerLot<=0) return 0;
+
+   double lot = riskMoney / lossPerLot;
+
+   double minLot = SymbolInfoDouble(sym,SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(sym,SYMBOL_VOLUME_MAX);
+
+   lot = MathMax(minLot, MathMin(maxLot, lot));
+   return NormalizeDouble(lot, 8);
+}
+
+// =====================================================
+// ===== OPEN RETRY =====
+bool OpenTradeRetry(string sym,string dir,double lot,double sl,double tp)
+{
+   ENUM_ORDER_TYPE type;
+   if(dir=="BUY") type = ORDER_TYPE_BUY;
+   else if(dir=="SELL") type = ORDER_TYPE_SELL;
+   else { Print("Invalid signal direction: ", dir); return false; }
+
+   for(int i=1; i<=OpenRetry; i++)
+   {
+      Sleep(250);
+
+      if(SendDeal(sym, type, lot, sl, tp, 0))
+         return true;
+
+      if(DebugLog) Print("Open retry ", i, " failed for ", sym, " dir=", dir);
+   }
+   return false;
+}
+
+// =====================================================
+void ProcessSignal(string json)
+{
+   if(DebugLog) Print("Received JSON: ", json);
+
+   if(JV(json,"status")!="ok")
+   {
+      if(DebugLog) Print("Status is not OK");
+      return;
+   }
+
+   string sid = JV(json,"signal_id");
+   if(DebugLog) Print("Signal ID: ", sid, " | Last ID: ", last_signal_id);
+
+   if(sid==last_signal_id)
+   {
+      if(DebugLog) Print("Signal already processed");
+      return;
+   }
+
+   string timeStr = JV(json,"time");
+   datetime sigTime = ParseSignalTime(timeStr);
+
+   if(sigTime==0 || (TimeCurrent()-sigTime) > (long)MaxSignalAgeMinutes*60)
+   {
+      if(DebugLog) Print("Signal too old / invalid time");
+      return;
+   }
+
+   string apiSym = JV(json,"symbol");
+   string sym = ResolveSymbol(apiSym);
+   string dir = JV(json,"signal");
+
+   if(!SymbolSelect(sym,true))
+   {
+      Print("Symbol not found: ", sym, " (from API: ", apiSym, ")");
+      return;
+   }
+
+   // angka dari API
+   double entry = StringToDouble(JV(json,"entry"));
+   double sl    = StringToDouble(JV(json,"sl"));
+   double tp1   = StringToDouble(JV(json,"tp1"));
+   double tp2   = StringToDouble(JV(json,"tp2"));
+   double tp3   = StringToDouble(JV(json,"tp3"));
+
+   double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
+   double price = (dir=="BUY") ? SymbolInfoDouble(sym,SYMBOL_ASK) : SymbolInfoDouble(sym,SYMBOL_BID);
+
+   if(MathAbs(price-entry)/pt > EntryTolerancePoints)
+   {
+      if(DebugLog) Print("Price out of tolerance. Price=", price, " Entry=", entry);
+      return;
+   }
+
+   // ===== cek posisi existing + flip kalau beda arah
+   bool hasPos = PositionSelect(sym);
+   if(SwitchOnNewSignal && hasPos)
+   {
+      long magic = (long)PositionGetInteger(POSITION_MAGIC);
+      long type  = (long)PositionGetInteger(POSITION_TYPE);
+
+      if(!CloseAnyPositionOnSymbol && magic != EA_MAGIC)
+      {
+         if(DebugLog) Print("Position exists but not EA magic -> ignore signal");
+         last_signal_id = sid;
+         return;
+      }
+
+      bool posIsBuy  = (type == POSITION_TYPE_BUY);
+      bool sigIsBuy  = (dir == "BUY");
+
+      if(posIsBuy == sigIsBuy)
+      {
+         if(DebugLog) Print("Signal direction SAME as current position -> ignore (no flip).");
+         last_signal_id = sid;
+         return;
+      }
+
+      if(DebugLog) Print("Signal direction DIFFERENT -> closing then opening new. sym=", sym, " dir=", dir);
+
+      if(!ClosePositionsOnSymbol(sym))
+      {
+         Print("Failed to close existing position(s) on ", sym, ". Will retry next tick.");
+         return;
+      }
+
+      ResetStateAfterPositionChange();
+      g_tp1 = 0; g_tp2 = 0; g_tp3 = 0;
+      g_active_symbol = "";
+   }
+
+   // set TP global untuk posisi baru
+   g_tp1 = tp1;
+   g_tp2 = tp2;
+   g_tp3 = tp3;
+
+   // lot
+   double lot;
+   if(ManualLot > 0.0) lot = NormalizeLot(sym, ManualLot);
+   else                lot = NormalizeLot(sym, CalculateLot(sym, entry, sl));
+
+   if(lot <= 0)
+   {
+      if(DebugLog) Print("Invalid lot size");
+      return;
+   }
+
+   // OPEN posisi baru
+   if(!OpenTradeRetry(sym, dir, lot, sl, g_tp3))
+   {
+      Print("OpenTrade FAILED after close. last_signal_id NOT updated so EA will retry.");
+      return;
+   }
+
+   // simpan SL awal (untuk mode SLMoveMode=2)
+   g_initial_sl = sl;
+
+   ResetStateAfterPositionChange();    // reset flags trailing
+   g_initial_sl = sl;                  // set lagi setelah reset
+   g_active_symbol = sym;
+
+   last_signal_id = sid;
+
+   if(DebugLog) Print("FLIP SUCCESS: now open ", dir, " on ", sym, " | signal_id=", sid);
+}
+
+// =====================================================
+bool ShouldMoveSL(long type, double currentSL, double newSL)
+{
+   if(currentSL == 0.0) return true;
+   if(type==POSITION_TYPE_BUY)  return (newSL > currentSL);
+   if(type==POSITION_TYPE_SELL) return (newSL < currentSL);
+   return false;
+}
+
+// =====================================================
+double ApplyStopLevelGuard(string sym, long type, double newSL, double price)
+{
+   int stops = (int)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
+   if(stops <= 0) return newSL;
+
+   double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
+   double minDist = stops * pt;
+
+   if(type==POSITION_TYPE_BUY)
+   {
+      double maxSL = price - minDist;
+      if(newSL > maxSL) newSL = maxSL;
+   }
+   else if(type==POSITION_TYPE_SELL)
+   {
+      double minSL = price + minDist;
+      if(newSL < minSL) newSL = minSL;
+   }
+   return newSL;
+}
+
+// =====================================================
+void ManageTrailingSL()
+{
+   string sym = (g_active_symbol != "" ? g_active_symbol : _Symbol);
+
+   if(!PositionSelect(sym))
+   {
+      sl_tp1_moved = false;
+      sl_tp2_moved = false;
+      tp3_runner_enabled = false;
+
+      g_tp1 = 0; g_tp2 = 0; g_tp3 = 0;
+      g_initial_sl = 0;
+      g_active_symbol = "";
+      return;
+   }
+
+   long magic = (long)PositionGetInteger(POSITION_MAGIC);
+   if(magic != EA_MAGIC) return;
+
+   long type = (long)PositionGetInteger(POSITION_TYPE);
+
+   double bid = SymbolInfoDouble(sym, SYMBOL_BID);
+   double ask = SymbolInfoDouble(sym, SYMBOL_ASK);
+   double price = (type==POSITION_TYPE_BUY) ? bid : ask;
+
+   double currentSL  = PositionGetDouble(POSITION_SL);
+   double entryPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+   double pt = SymbolInfoDouble(sym, SYMBOL_POINT);
+
+   // ===== TP3 RUNNER
+   if(EnableRunnerAfterTP3 && !tp3_runner_enabled && g_tp3 > 0)
+   {
+      bool touchedTP3 = (type==POSITION_TYPE_BUY) ? (price >= g_tp3) : (price <= g_tp3);
+      if(touchedTP3)
+      {
+         tp3_runner_enabled = true;
+
+         double be = (type==POSITION_TYPE_BUY) ? (entryPrice + BE_BufferPoints*pt)
+                                               : (entryPrice - BE_BufferPoints*pt);
+
+         double newSL = currentSL;
+         if(type==POSITION_TYPE_BUY && newSL < be) newSL = be;
+         if(type==POSITION_TYPE_SELL && newSL > be) newSL = be;
+
+         newSL = ApplyStopLevelGuard(sym, type, newSL, price);
+
+         ModifySLTP(sym, newSL, 0.0);
+         Print("TP3 touched -> Runner ON (TP removed).");
+      }
+   }
+
+   if(EnableRunnerAfterTP3 && tp3_runner_enabled)
+   {
+      double trailDist = TP3TrailPoints * pt;
+      if(trailDist <= 0) return;
+
+      double newSL = (type==POSITION_TYPE_BUY) ? (price - trailDist) : (price + trailDist);
+      newSL = ApplyStopLevelGuard(sym, type, newSL, price);
+
+      if(ShouldMoveSL(type, currentSL, newSL))
+         ModifySLTP(sym, newSL, 0.0);
+
+      return;
+   }
+
+   // ===== TP1 touched (mode-based)
+   if(!sl_tp1_moved && g_tp1 > 0 &&
+      ((type==POSITION_TYPE_BUY && price>=g_tp1) ||
+       (type==POSITION_TYPE_SELL && price<=g_tp1)))
+   {
+      if(SLMoveMode == 0)
+      {
+         // mode lama: TP1 -> SL ke BE+buffer
+         double newSL = (type==POSITION_TYPE_BUY) ? (entryPrice + BE_BufferPoints*pt)
+                                                  : (entryPrice - BE_BufferPoints*pt);
+
+         newSL = ApplyStopLevelGuard(sym, type, newSL, price);
+
+         if(ShouldMoveSL(type, currentSL, newSL))
+            ModifySLTP(sym, newSL, g_tp3);
+      }
+      else if(SLMoveMode == 2 && g_initial_sl != 0)
+      {
+         // alternatif: TP1 -> geser setengah jalan dari SL awal menuju BE(+buffer)
+         double be = (type==POSITION_TYPE_BUY) ? (entryPrice + BE_BufferPoints*pt)
+                                               : (entryPrice - BE_BufferPoints*pt);
+
+         double newSL = (g_initial_sl + be) / 2.0;
+
+         newSL = ApplyStopLevelGuard(sym, type, newSL, price);
+
+         if(ShouldMoveSL(type, currentSL, newSL))
+            ModifySLTP(sym, newSL, g_tp3);
+      }
+      else
+      {
+         // mode 1: TP1 tidak pindah
+         if(DebugLog) Print("TP1 touched -> SL not moved (SLMoveMode=1).");
+      }
+
+      sl_tp1_moved = true;
+   }
+
+   // ===== TP2 touched -> SL to TP1 (sesuai request)
+   if(!sl_tp2_moved && g_tp2 > 0 &&
+      ((type==POSITION_TYPE_BUY && price>=g_tp2) ||
+       (type==POSITION_TYPE_SELL && price<=g_tp2)))
+   {
+      double newSL = g_tp1; // ✅ pindah ke TP1
+
+      newSL = ApplyStopLevelGuard(sym, type, newSL, price);
+
+      if(ShouldMoveSL(type, currentSL, newSL))
+         ModifySLTP(sym, newSL, g_tp3);
+
+      sl_tp2_moved = true;
+   }
+}
+
+// =====================================================
+void ModifySLTP(string sym, double newSL, double newTP)
+{
+   if(!PositionSelect(sym)) return;
+
+   long magic = (long)PositionGetInteger(POSITION_MAGIC);
+   if(magic != EA_MAGIC) return;
+
+   MqlTradeRequest r;
+   MqlTradeResult  rs;
+   ZeroMemory(r);
+   ZeroMemory(rs);
+
+   ulong ticket = (ulong)PositionGetInteger(POSITION_TICKET);
+
+   r.action   = TRADE_ACTION_SLTP;
+   r.position = ticket;
+   r.symbol   = sym;
+   r.sl       = newSL;
+   r.tp       = newTP;
+
+   if(!OrderSend(r, rs))
+      Print("Modify SL/TP failed: retcode=", rs.retcode, " comment=", rs.comment);
+   else
+   {
+      int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+      Print("SL/TP modified. sym=", sym,
+            " SL=", DoubleToString(newSL, digits),
+            " TP=", DoubleToString(newTP, digits));
+   }
+}
